@@ -138,17 +138,33 @@ class TankAlert:
 
 @dataclass
 class LevelerStatus:
-    """Leveler/jack system status (event 0x10).
+    """Leveler Type 4 jack-controller status (event 0x10).
 
-    Leveling systems report their current position/state.
-    Status byte format depends on leveler type (automatic, multi-leg, air-bag, etc.).
+    One instance per device — a single frame can batch multiple jack
+    controllers (see parse_leveler_status), though every real capture on
+    file so far has carried exactly one. Confirmed against real hardware:
+    flags cross-checked against physical jack state (deployed vs. stowed),
+    x_angle/y_angle cross-checked to the tenth of a degree against the
+    console's own readout. See docs/TECH_SPEC.md § Leveler Status for the
+    decompiled-source derivation (LogicalDeviceLevelerStatusType4.cs).
+
+    Only Leveler Type 4 (event 0x10) is covered. Types 1/3/5 use different
+    event codes (0x12/0x13/0x14) entirely and aren't parsed by this
+    integration — confirm which type a given coach reports before assuming
+    this layout applies.
     """
 
     table_id: int = 0
     device_id: int = 0
-    is_active: bool = False  # True when leveler is operating
-    position_code: int = 0  # Leveler position (0=retracted, 1=extended, 2=mid, etc.)
-    level_achieved: bool = False  # True when desired level achieved
+    is_level: bool = False
+    jacks_fully_retracted: bool = False
+    jacks_grounded: bool = False
+    jacks_moving: bool = False
+    excess_angle: bool = False
+    excess_twist: bool = False
+    screen_selected: int = 0  # LogicalDeviceLevelerScreenType4 enum value
+    x_angle: float = 0.0  # left/right tilt, degrees
+    y_angle: float = 0.0  # front/back tilt, degrees
 
 
 @dataclass
@@ -655,24 +671,61 @@ def parse_hour_meter(data: bytes) -> HourMeter | None:
     )
 
 
-def parse_leveler_status(data: bytes) -> LevelerStatus | None:
-    """Parse Leveler status (0x10).
+def parse_leveler_status(data: bytes) -> list[LevelerStatus]:
+    """Parse Leveler Type 4 status (event 0x10).
 
-    Format: [0x10][tableId][deviceId][status][position]
-      status bit 0: is_active (leveler operating)
-      status bit 1: level_achieved (desired level reached)
-      position: 0=retracted, 1=extended, 2=mid, 3=error
+    Frame: [eventType][tableId] followed by one or more repeating 9-byte
+    device blocks, [deviceId][8-byte LogicalDeviceLevelerStatusType4
+    payload] — confirmed against real hardware (docs/TECH_SPEC.md §
+    Leveler Status). Every real capture so far carries exactly one block,
+    but the loop handles N correctly regardless.
+
+    Per-device 8-byte payload:
+      byte 0: flags bitmask —
+        0x01 is_level, 0x02 jacks_fully_retracted, 0x04 jacks_grounded,
+        0x08 jacks_moving, 0x10 excess_angle, 0x20 excess_twist
+      byte 1: screen_selected (LogicalDeviceLevelerScreenType4 enum —
+        which console UI screen is active, e.g. Home=0, AutoLevel=1)
+      bytes 2-4: ButtonsEnabledRaw, 24-bit — console-UI-only, not exposed
+      bytes 5-7: bit-packed X/Y bubble-level angle —
+        x_angle = (byte5 upper nibble) + (byte6 upper 5 bits)/32.0,
+                  negated if byte6 bit 2 is set
+        y_angle = (byte5 lower nibble) + (byte7 upper 5 bits)/32.0,
+                  negated if byte7 bit 2 is set
     """
-    if len(data) < 5:
-        return None
-    status = data[3]
-    return LevelerStatus(
-        table_id=data[1],
-        device_id=data[2],
-        is_active=bool(status & 0x01),
-        position_code=data[4] if len(data) > 4 else 0,
-        level_achieved=bool(status & 0x02),
-    )
+    if len(data) < 2:
+        return []
+    table_id = data[1]
+    results: list[LevelerStatus] = []
+    offset = 2
+    while offset + 9 <= len(data):
+        device_id = data[offset]
+        payload = data[offset + 1:offset + 9]
+        flags = payload[0]
+        b5, b6, b7 = payload[5], payload[6], payload[7]
+        x_angle = (b5 >> 4) + ((b6 >> 3) / 32.0)
+        if b6 & 0x04:
+            x_angle = -x_angle + 0.0
+        y_angle = (b5 & 0x0F) + ((b7 >> 3) / 32.0)
+        if b7 & 0x04:
+            y_angle = -y_angle + 0.0
+        results.append(
+            LevelerStatus(
+                table_id=table_id,
+                device_id=device_id,
+                is_level=bool(flags & 0x01),
+                jacks_fully_retracted=bool(flags & 0x02),
+                jacks_grounded=bool(flags & 0x04),
+                jacks_moving=bool(flags & 0x08),
+                excess_angle=bool(flags & 0x10),
+                excess_twist=bool(flags & 0x20),
+                screen_selected=payload[1],
+                x_angle=x_angle,
+                y_angle=y_angle,
+            )
+        )
+        offset += 9
+    return results
 
 
 def parse_tank_alert(data: bytes) -> TankAlert | None:

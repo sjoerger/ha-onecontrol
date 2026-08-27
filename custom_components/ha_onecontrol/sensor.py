@@ -8,11 +8,11 @@ Creates sensor entities for:
   - Tank alerts (threshold/connectivity events)
   - Generator status (event 0x0A)
   - Hour meter (event 0x0F)
-  - Leveler position (event 0x10)
-  - Cover / slide / awning STATE (events 0x0D/0x0E) — no control, safety
+  - Leveler status (Type 4, event 0x10) — flags/screen state plus front-back and left-right tilt angle
+  - Cover / slide / awning motor current (events 0x0D/0x0E) — control lives in cover.py
   - Gateway diagnostics: device count, table ID, protocol version
 
-Reference: INTERNALS.md § Event Types, § Cover / Slide / Awning
+Reference: docs/TECH_SPEC.md § H-Bridge Cover Control, § Leveler Status
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (
     CONF_ADDRESS,
+    DEGREE,
     EntityCategory,
     UnitOfElectricCurrent,
     UnitOfElectricPotential,
@@ -115,7 +116,11 @@ async def async_setup_entry(
                 key = f"{item.table_id:02x}:{item.device_id:02x}"
                 if key not in discovered_levelers:
                     discovered_levelers.add(key)
-                    new.append(OneControlLevelerPositionSensor(coordinator, address, item.table_id, item.device_id))
+                    new.extend([
+                        OneControlLevelerStatusSensor(coordinator, address, item.table_id, item.device_id),
+                        OneControlLevelerAngleSensor(coordinator, address, item.table_id, item.device_id, "x"),
+                        OneControlLevelerAngleSensor(coordinator, address, item.table_id, item.device_id, "y"),
+                    ])
 
             elif isinstance(item, TankAlert):
                 key = f"{item.table_id:02x}:{item.device_id:02x}"
@@ -155,7 +160,11 @@ async def async_setup_entry(
     for key, lev in coordinator.levelers.items():
         if key not in discovered_levelers:
             discovered_levelers.add(key)
-            entities.append(OneControlLevelerPositionSensor(coordinator, address, lev.table_id, lev.device_id))
+            entities.extend([
+                OneControlLevelerStatusSensor(coordinator, address, lev.table_id, lev.device_id),
+                OneControlLevelerAngleSensor(coordinator, address, lev.table_id, lev.device_id, "x"),
+                OneControlLevelerAngleSensor(coordinator, address, lev.table_id, lev.device_id, "y"),
+            ])
     for key, alert in coordinator.tank_alerts.items():
         if key not in discovered_tank_alerts:
             discovered_tank_alerts.add(key)
@@ -724,10 +733,12 @@ class OneControlCoverCurrentSensor(_OneControlSensorBase):
 # ── Leveler Sensors ───────────────────────────────────────────────────────
 
 
-class OneControlLevelerPositionSensor(_OneControlSensorBase):
-    """Leveler position sensor — created dynamically as levelers are discovered."""
+class _OneControlLevelerSensorBase(_OneControlSensorBase):
+    """Base for leveler sensors keyed by table_id/device_id.
 
-    _attr_icon = "mdi:format-horizontal-align-center"
+    Shared by the status and angle sensors below, which both react only to
+    LevelerStatus events for their own device.
+    """
 
     def __init__(
         self,
@@ -740,21 +751,68 @@ class OneControlLevelerPositionSensor(_OneControlSensorBase):
         self._table_id = table_id
         self._device_id = device_id
         self._key = f"{table_id:02x}:{device_id:02x}"
-        self._attr_unique_id = f"{self._mac}_leveler_position_{device_id:02x}"
         self._unsub = coordinator.register_event_callback(self._on_event)
+
+    async def async_will_remove_from_hass(self) -> None:
+        self._unsub()
+
+    @callback
+    def _on_event(self, event: Any) -> None:
+        items = event if isinstance(event, list) else [event]
+        for item in items:
+            if (
+                isinstance(item, LevelerStatus)
+                and item.table_id == self._table_id
+                and item.device_id == self._device_id
+            ):
+                self.async_write_ha_state()
+                return
+
+
+class OneControlLevelerStatusSensor(_OneControlLevelerSensorBase):
+    """Leveler status sensor — created dynamically as levelers are discovered.
+
+    Primary state is a priority-ordered summary of the confirmed flag bits
+    (moving > excess twist > excess angle > level > not_level); the
+    individual flags, console screen, and tilt angles are all exposed as
+    attributes too (angles also get their own numeric sensors below, since
+    that's the most generally useful new data here). Replaces a prior
+    sensor that read the wrong bytes entirely — see protocol/events.py
+    LevelerStatus / parse_leveler_status and docs/TECH_SPEC.md § Leveler
+    Status for the verified byte layout.
+    """
+
+    _attr_icon = "mdi:spirit-level"
+
+    def __init__(
+        self,
+        coordinator: OneControlCoordinator,
+        address: str,
+        table_id: int,
+        device_id: int,
+    ) -> None:
+        super().__init__(coordinator, address, table_id, device_id)
+        self._attr_unique_id = f"{self._mac}_leveler_status_{device_id:02x}"
 
     @property
     def name(self) -> str:
         base = self.coordinator.device_name(self._table_id, self._device_id)
-        return f"{base} Position"
+        return f"{base} Status"
 
     @property
     def native_value(self) -> str | None:
         leveler = self.coordinator.levelers.get(self._key)
         if not leveler:
             return None
-        positions = {0: "retracted", 1: "extended", 2: "mid", 3: "error"}
-        return positions.get(leveler.position_code, f"unknown_{leveler.position_code}")
+        if leveler.jacks_moving:
+            return "moving"
+        if leveler.excess_twist:
+            return "excess_twist"
+        if leveler.excess_angle:
+            return "excess_angle"
+        if leveler.is_level:
+            return "level"
+        return "not_level"
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
@@ -762,22 +820,76 @@ class OneControlLevelerPositionSensor(_OneControlSensorBase):
         if not leveler:
             return {}
         return {
-            "is_active": leveler.is_active,
-            "level_achieved": leveler.level_achieved,
-            "raw_position_code": leveler.position_code,
+            "is_level": leveler.is_level,
+            "jacks_fully_retracted": leveler.jacks_fully_retracted,
+            "jacks_grounded": leveler.jacks_grounded,
+            "jacks_moving": leveler.jacks_moving,
+            "excess_angle": leveler.excess_angle,
+            "excess_twist": leveler.excess_twist,
+            # LogicalDeviceLevelerScreenType4 enum value — which console UI
+            # screen is active (Home=0, AutoLevel=1, JackMovementManual=2
+            # confirmed; the remaining ~14 named values weren't individually
+            # decompiled — see docs/TECH_SPEC.md § Leveler Status).
+            "screen_selected": leveler.screen_selected,
+            "x_angle": leveler.x_angle,
+            "y_angle": leveler.y_angle,
         }
+
+
+class OneControlLevelerAngleSensor(_OneControlLevelerSensorBase):
+    """Leveler tilt angle sensor (front/back or left/right), in degrees.
+
+    See protocol/events.py LevelerStatus.x_angle/y_angle — confirmed to the
+    tenth of a degree against the console's own readout (docs/TECH_SPEC.md
+    § Leveler Status). Not exposed at all by the sensor this replaces;
+    likely the most genuinely useful new data here.
+    """
+
+    _attr_native_unit_of_measurement = DEGREE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_suggested_display_precision = 1
+    _attr_icon = "mdi:angle-acute"
+
+    def __init__(
+        self,
+        coordinator: OneControlCoordinator,
+        address: str,
+        table_id: int,
+        device_id: int,
+        axis: str,  # "x" (left/right) or "y" (front/back)
+    ) -> None:
+        super().__init__(coordinator, address, table_id, device_id)
+        self._axis = axis
+        label = "left_right" if axis == "x" else "front_back"
+        self._attr_unique_id = f"{self._mac}_leveler_{label}_angle_{device_id:02x}"
+
+    @property
+    def name(self) -> str:
+        base = self.coordinator.device_name(self._table_id, self._device_id)
+        suffix = "Left/Right Angle" if self._axis == "x" else "Front/Back Angle"
+        return f"{base} {suffix}"
+
+    @property
+    def native_value(self) -> float | None:
+        leveler = self.coordinator.levelers.get(self._key)
+        if not leveler:
+            return None
+        return leveler.x_angle if self._axis == "x" else leveler.y_angle
 
     async def async_will_remove_from_hass(self) -> None:
         self._unsub()
 
     @callback
     def _on_event(self, event: Any) -> None:
-        if (
-            isinstance(event, LevelerStatus)
-            and event.table_id == self._table_id
-            and event.device_id == self._device_id
-        ):
-            self.async_write_ha_state()
+        items = event if isinstance(event, list) else [event]
+        for item in items:
+            if (
+                isinstance(item, LevelerStatus)
+                and item.table_id == self._table_id
+                and item.device_id == self._device_id
+            ):
+                self.async_write_ha_state()
+                return
 
 
 # ── Tank Alert Sensors ────────────────────────────────────────────────────

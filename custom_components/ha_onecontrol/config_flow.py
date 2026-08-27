@@ -46,7 +46,7 @@ _PAIRING_METHOD_UNSET = "unset"
 class OneControlConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for OneControl."""
 
-    VERSION = 2
+    VERSION = 5
 
     def __init__(self) -> None:
         """Initialise flow state."""
