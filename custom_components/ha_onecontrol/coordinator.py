@@ -167,6 +167,20 @@ _HBRIDGE_STOP_BURST_INTERVAL_S = 0.15
 # ~35s; this is comfortably above that.
 _HBRIDGE_MAX_CLOSE_RUNTIME_S = 60.0
 
+# Debug logs (2026-09-29, temp/cover.logs) show every event from the gateway
+# — not just CoverStatus — arriving as an identical duplicate pair a few ms
+# apart (suspected stale BLE client/scanner not disconnected on reconnect;
+# see docs/TECH_SPEC.md § H-Bridge Cover Control). Harmless for every other
+# consumer here (they just overwrite a dict with the same value twice), but
+# CoverStallInference counts discrete samples: a duplicated frame silently
+# doubles the effective sample rate, which let a 2-sample warmup elapse
+# after only one real motor sample and fire the extend-impact detector
+# directly on the startup inrush spike it exists to skip. Real samples are
+# ~200-500ms apart (_HBRIDGE_RESEND_INTERVAL_S / observed gateway cadence);
+# a duplicate lands within single-digit ms — this window sits comfortably
+# between the two with margin on both sides.
+_COVER_STATUS_DEDUP_WINDOW_S = 0.05
+
 # TEST FORWARD (extend) — diagnostic only, deliberately has NO current-based
 # auto-stop. There is NO auto-reverse safety behavior on this hardware —
 # past full extension the motor keeps driving Forward and the fabric starts
@@ -523,6 +537,10 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             target_state="opening",
             warmup_samples=DEFAULT_EXTEND_STALL_WARMUP_SAMPLES,
         )
+        # Last (status, position, current_draw) + monotonic time seen per
+        # device key, for the duplicate-frame debounce in
+        # _update_cover_stall_inference — see _COVER_STATUS_DEDUP_WINDOW_S.
+        self._cover_status_dedup: dict[str, tuple[tuple[int, int | None, float | None], float]] = {}
         # ExtendDipDetector (protocol/cover_inference.py) was tried here and
         # reverted: on its first live trial (temp/logs-27) it confirmed a
         # false-early-stop — the awning stopped ~2s short of full extension,
@@ -711,6 +729,20 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         motion (wall switch or, in future, HA).  Never sends a command.
         """
         key = _device_key(event.table_id, event.device_id)
+
+        # Debounce duplicate frames (see _COVER_STATUS_DEDUP_WINDOW_S) before
+        # they reach either sample-counting detector below.
+        now = time.monotonic()
+        fingerprint = (event.status, event.position, event.current_draw)
+        last = self._cover_status_dedup.get(key)
+        if (
+            last is not None
+            and last[0] == fingerprint
+            and (now - last[1]) < _COVER_STATUS_DEDUP_WINDOW_S
+        ):
+            return
+        self._cover_status_dedup[key] = (fingerprint, now)
+
         streak = self._cover_stall_inference.update(key, event)
         if streak is not None:
             _LOGGER.info(
