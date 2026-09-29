@@ -233,6 +233,34 @@ A current-*dip* based trigger for extend (`ExtendDipDetector`, same module) was 
 - Extend auto-stop carries a small, user-accepted current-threshold overshoot (roughly the ~300ms BLE status-frame reporting gap plus physical motor/roller stop momentum) — validated across multiple trials as minor and not causing problems on subsequent retracts.
 - Since position is never available, `OneControlCover` sets `assumed_state = True`. Without it, the stock HA cover card infers "fully open"/"fully closed" purely from `is_closed` and greys out the opposite directional button after any partial motion — there is no way to represent "partially extended" otherwise.
 
+### 5.7 Leveler Status (Type 4)
+
+Event `0x10` covers only **Leveler Type 4** — three other leveler hardware families exist in the decompiled source (`Leveler1DeviceStatus`=18, `Leveler3DeviceStatus`=19, `Leveler5DeviceStatus`=20, i.e. events `0x12`/`0x13`/`0x14`) with entirely different event codes this integration does not parse. Confirm a given coach reports `0x10` before assuming this layout applies (real capture showed 1,532 occurrences of `0x10` and zero of the other three on the one coach checked so far).
+
+**Frame shape mirrors the H-bridge cover frame** (§5.6): `[eventType][tableId]` followed by one or more repeating 9-byte device blocks, `[deviceId][8-byte LogicalDeviceLevelerStatusType4 payload]`. Every real capture on file so far carries exactly one block (11-byte total frame length), but `parse_leveler_status` loops over N correctly.
+
+Per-device 8-byte payload:
+
+| Byte(s) | Field | Notes |
+|---|---|---|
+| 0 | Flags bitmask | `0x01` is_level, `0x02` jacks_fully_retracted, `0x04` jacks_grounded, `0x08` jacks_moving, `0x10` excess_angle, `0x20` excess_twist |
+| 1 | `screen_selected` | `LogicalDeviceLevelerScreenType4` enum — which console UI screen is active (`Home=0`, `AutoLevel=1`, `JackMovementManual=2` confirmed; ~14 more named values not individually decompiled), **not** a jack position |
+| 2-4 | `ButtonsEnabledRaw` | 24-bit, console-UI-only — not exposed as an entity |
+| 5-7 | X/Y bubble-level angle | bit-packed, see below |
+
+X/Y angle decode (read directly from the vendor property getters, not inferred):
+
+```
+x_angle = (upper nibble of byte 5) + (upper 5 bits of byte 6) / 32.0, negated if bit 2 of byte 6 is set
+y_angle = (lower nibble of byte 5) + (upper 5 bits of byte 7) / 32.0, negated if bit 2 of byte 7 is set
+```
+
+**Validated against real hardware**, not just the decompiled source: a real idle capture (`table=0x16 device=0x0B`, raw `10160b0000fffea7001107`) decoded to `x_angle=+0.0625°` / `y_angle≈0.0°` with all flags false. Cross-checked three independent ways: (1) jacks were confirmed physically deployed, matching `jacks_fully_retracted=False`; (2) the coach was confirmed near-level by feel, matching near-zero angles on both axes; (3) the console's own leveling screen displayed front/back `0.0` and left/right `+0.1`, an exact match to the computed values at the console's one-decimal display precision, and also identifies **X = left/right, Y = front/back**.
+
+This replaced a prior implementation that was never checked against the vendor app and had every field wrong: it treated byte 0 bit 0 as "leveler operating" when it's actually `is_level` (true when level is *achieved* — the opposite sense), byte 0 bit 1 as "level achieved" when it's actually `jacks_fully_retracted` (an unrelated concept), and byte 1 as a 4-value jack-position code when it's actually a 17-value console-screen enum. This fully explained a user-reported "backwards" symptom: the old "is_active" attribute read true exactly when the jacks had *finished* moving and settled, not while they were working.
+
+**Not yet validated**: `is_level` and `jacks_moving` (and the excess-angle/twist fault flags) only have their *bit positions* confirmed from the decompiled source — none have been observed actually changing during a real leveling cycle yet, since testing so far has only covered the idle/at-rest state. Confirming those against a live auto-level cycle is the natural next step before trusting them as an activity/completion signal.
+
 ## 6. State and Entity Model
 
 - Switch entities map relay actions and status.
@@ -242,6 +270,9 @@ A current-*dip* based trigger for extend (`ExtendDipDetector`, same module) was 
 - Cover entities (Awning/Slide) expose full Open/Close/Stop control (`assumed_state = True` — see §5.6),
   backed by the current-based auto-stop loops. `sensor.<device>_motor_current` and a text-state sensor
   (`sensor.<device>_cover_state`, predates the cover entity) also exist per device.
+- Leveler (Type 4) sensor entities per device: a status sensor summarizing the confirmed flag bits (with
+  all flags/screen/angles as attributes), plus separate front-back and left-right tilt angle sensors in
+  degrees — see §5.7.
 
 ## 7. Command and Control Surface
 

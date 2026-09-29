@@ -134,6 +134,34 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         )
         version = 4
 
+    if version == 4:
+        # v4→v5: rename leveler sensor unique_ids from "_leveler_position_" to
+        # "_leveler_status_" — the old sensor read the wrong bytes entirely and
+        # never actually reported a position (see docs/TECH_SPEC.md § Leveler
+        # Status), so this is a rename, not a semantic change.
+        ent_reg = er.async_get(hass)
+        entries = er.async_entries_for_config_entry(ent_reg, entry.entry_id)
+        leveler_pattern = re.compile(r"^([0-9a-f]{12})_leveler_position_([0-9a-f]{2})$")
+
+        for ent in entries:
+            match = leveler_pattern.match(ent.unique_id or "")
+            if not match:
+                continue
+            mac, device = match.groups()
+            new_unique_id = f"{mac}_leveler_status_{device}"
+            ent_reg.async_update_entity(ent.entity_id, new_unique_id=new_unique_id)
+            _LOGGER.info(
+                "Migration: renamed leveler sensor %s → %s",
+                ent.unique_id,
+                new_unique_id,
+            )
+
+        hass.config_entries.async_update_entry(entry, version=5)
+        _LOGGER.info(
+            "Migration of OneControl entry %s to version 5 complete", entry.entry_id
+        )
+        version = 5
+
     return True
 
 

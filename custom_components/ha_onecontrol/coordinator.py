@@ -4201,7 +4201,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self._ensure_metadata_for_table(event.table_id)
 
         elif isinstance(event, list):
-            # Multi-item events: HvacZone list, TankLevel list, DeviceMetadata list
+            # Multi-item events: HvacZone list, TankLevel list, DeviceMetadata
+            # list, LevelerStatus list (a frame can batch multiple jack
+            # controllers, though every real capture so far has carried
+            # exactly one — see protocol/events.py parse_leveler_status)
+            leveler_device_names = []
             for item in event:
                 if isinstance(item, HvacZone):
                     self._handle_hvac_zone(item)
@@ -4211,6 +4215,20 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                     self._ensure_metadata_for_table(item.table_id)
                 elif isinstance(item, DeviceMetadata):
                     self._process_metadata(item)
+                elif isinstance(item, LevelerStatus):
+                    key = _device_key(item.table_id, item.device_id)
+                    leveler_device_names.append(
+                        self.device_name(item.table_id, item.device_id)
+                    )
+                    self.levelers[key] = item
+                    self._ensure_metadata_for_table(item.table_id)
+
+            if leveler_device_names:
+                _LOGGER.debug(
+                    "Host: LevelerStatus %s raw=%s",
+                    ", ".join(leveler_device_names),
+                    frame.hex(),
+                )
 
         elif isinstance(event, TankLevel):
             key = _device_key(event.table_id, event.device_id)
@@ -4245,11 +4263,6 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         elif isinstance(event, HourMeter):
             key = _device_key(event.table_id, event.device_id)
             self.hour_meters[key] = event
-            self._ensure_metadata_for_table(event.table_id)
-
-        elif isinstance(event, LevelerStatus):
-            key = _device_key(event.table_id, event.device_id)
-            self.levelers[key] = event
             self._ensure_metadata_for_table(event.table_id)
 
         elif isinstance(event, TankAlert):
