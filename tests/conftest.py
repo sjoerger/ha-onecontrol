@@ -27,7 +27,9 @@ _STUBS = [
     "homeassistant.config_entries",
     "homeassistant.core",
     "homeassistant.const",
+    "homeassistant.exceptions",
     "homeassistant.helpers",
+    "homeassistant.helpers.storage",
     "homeassistant.helpers.update_coordinator",
     "homeassistant.helpers.device_registry",
     "homeassistant.helpers.entity_registry",
@@ -43,3 +45,21 @@ _STUBS = [
 
 for _name in _STUBS:
     sys.modules.setdefault(_name, _StubModule(name=_name))
+
+# DataUpdateCoordinator must be a real (subscriptable) class: with a MagicMock
+# base, ``class OneControlCoordinator(DataUpdateCoordinator[...])`` collapses
+# into a mock and its methods can't be exercised.
+class _StubDataUpdateCoordinator:
+    def __class_getitem__(cls, item):
+        return cls
+
+
+sys.modules[
+    "homeassistant.helpers.update_coordinator"
+].DataUpdateCoordinator = _StubDataUpdateCoordinator
+
+# HomeAssistantError must be a real exception class so code under test can
+# ``raise`` it and tests can ``pytest.raises`` it (a MagicMock isn't raisable).
+sys.modules["homeassistant.exceptions"].HomeAssistantError = type(
+    "HomeAssistantError", (Exception,), {}
+)

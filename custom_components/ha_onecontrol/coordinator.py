@@ -161,6 +161,11 @@ _METADATA_SEED_DELAY_S = 2.0
 # panic-stop path retries up to 10x), so we don't either.
 _HBRIDGE_RESEND_INTERVAL_S = 0.5
 _HBRIDGE_STOP_BURST_COUNT = 5
+
+# A Bluetooth bond is only deleted as "stale" after this many consecutive
+# failed connection cycles — and never at all once the gateway has
+# authenticated before (see OneControlCoordinator._bond_removal_permitted).
+_STALE_BOND_MIN_FAILED_CYCLES = 3
 _HBRIDGE_STOP_BURST_INTERVAL_S = 0.15
 # Hard ceiling independent of the current-based stall detector — backstop
 # against a missed/failed detection. Real full retracts observed so far take
@@ -405,6 +410,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._pin_agent_ctx: PinAgentContext | None = None  # active D-Bus agent context
         self._pin_dbus_succeeded: bool = False  # bonding completed this session
         self._pin_already_bonded: bool = False  # BlueZ "already bonded" seen (sticky — not reset on disconnect)
+        # Sticky: True once this coordinator has ever authenticated.  Together
+        # with the persisted CONF_BONDED_SOURCE it marks a bond as known-good,
+        # which stale-bond removal must never touch.
+        self._authenticated_once: bool = False
+        self._bond_removal_warned: bool = False
         self._push_button_dbus_ok: bool = False
         # Source of the adapter/proxy used for the most recent HA-routed connect
         # attempt.  Persisted to config entry options after successful step-1 auth
@@ -1841,7 +1851,11 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # _pin_already_bonded is a sticky flag — unlike _pin_dbus_succeeded it is
         # NOT cleared by _on_disconnect, so it survives across the retry loop.
         # We remove the stale bond and attempt one fresh PIN pairing.
-        if (self.is_pin_gateway or self.is_x180t_gateway) and self._pin_already_bonded:
+        if (
+            (self.is_pin_gateway or self.is_x180t_gateway)
+            and self._pin_already_bonded
+            and self._bond_removal_permitted("connect retries exhausted")
+        ):
             _LOGGER.warning(
                 "%s gateway %s: BlueZ bond present but all connection attempts failed "
                 "— removing stale bond and retrying with fresh pairing",
@@ -2393,6 +2407,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # For PIN gateways the bond is only valid when D-Bus pairing completed
         # (_pin_dbus_succeeded).  For non-PIN gateways, step 1 auth is enough.
         _pairing_ok = self._authenticated
+        if _pairing_ok:
+            self._authenticated_once = True
+            self._bond_removal_warned = False
         if self._current_connect_source is not None and _pairing_ok:
             stored_source = self.entry.options.get(CONF_BONDED_SOURCE)
             if stored_source != self._current_connect_source:
@@ -2561,6 +2578,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             raise BleakError("CAN BLE authentication failed before CAN_READ subscribe") from exc
 
         self._authenticated = True
+        self._authenticated_once = True
         self._can_ble_confirmed = True
         self._can_read_subscribed = True  # auth complete; live relay commands now safe
         self.async_set_updated_data(self._build_data())
@@ -3548,6 +3566,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if "unlocked" in text.lower():
             _LOGGER.info("Step 1: gateway already unlocked")
             self._authenticated = True
+            self._authenticated_once = True
             return
 
         if len(data) != 4:
@@ -3570,6 +3589,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         if "unlocked" in verify_text.lower():
             _LOGGER.info("Step 1: gateway UNLOCKED")
             self._authenticated = True
+            self._authenticated_once = True
             self.async_set_updated_data(self._build_data())
         else:
             _LOGGER.warning("Step 1: unlock verify failed — got %s", verify.hex())
@@ -3591,6 +3611,42 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             _LOGGER.debug("Subscribed to SEED (0x0011)")
         except BleakError as exc:
             _LOGGER.warning("Failed to subscribe SEED: %s", exc)
+
+    def _bond_removal_permitted(self, where: str) -> bool:
+        """Decide whether a "stale" Bluetooth bond may be deleted.
+
+        Connection failures are overwhelmingly a weak signal, a gateway that
+        is powered off or busy (a phone app holding the session), or a
+        Home Assistant restart racing the gateway — not a stale bond.  Deleting
+        a working bond is costly: re-pairing needs the PIN agent and some PIN
+        gateways refuse a fresh bond request, which would leave the gateway
+        unreachable until the user re-pairs by hand.
+
+        So a bond that has authenticated before (sticky in-memory flag, or the
+        persisted CONF_BONDED_SOURCE) is never removed automatically.  A bond
+        that has never worked may be removed, but only after
+        ``_STALE_BOND_MIN_FAILED_CYCLES`` consecutive failed cycles.
+        """
+        if self._authenticated_once or self.entry.options.get(CONF_BONDED_SOURCE):
+            log = _LOGGER.debug if self._bond_removal_warned else _LOGGER.warning
+            self._bond_removal_warned = True
+            log(
+                "%s: NOT removing the Bluetooth bond for %s — this gateway has "
+                "authenticated before, so the failures are far more likely a weak "
+                "signal, a power cycle or a busy gateway than a stale bond. If the "
+                "gateway was factory-reset, remove the pairing manually "
+                "(bluetoothctl remove %s) and reload the integration.",
+                where, self.address, self.address,
+            )
+            return False
+        if self._consecutive_failures < _STALE_BOND_MIN_FAILED_CYCLES:
+            _LOGGER.debug(
+                "%s: bond not removed yet for %s (%d/%d failed cycles)",
+                where, self.address, self._consecutive_failures,
+                _STALE_BOND_MIN_FAILED_CYCLES,
+            )
+            return False
+        return True
 
     async def _remove_stale_bond(self) -> None:
         """Remove a stale bond and reset for re-pairing.
@@ -3637,6 +3693,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             await self._client.write_gatt_char(KEY_CHAR_UUID, key, response=False)
             _LOGGER.info("Step 2: auth key written — authentication complete")
             self._authenticated = True
+            self._authenticated_once = True
             self.async_set_updated_data(self._build_data())
         except BleakError as exc:
             _LOGGER.error("Step 2: failed to write KEY: %s", exc)
@@ -4485,6 +4542,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 self.is_pin_gateway
                 and self._consecutive_failures >= 3
                 and self._consecutive_failures % 3 == 0
+                and self._bond_removal_permitted("reconnect backoff")
             ):
                 _LOGGER.info(
                     "PIN gateway: %d failures — removing possibly stale bond",
