@@ -30,6 +30,8 @@ from homeassistant.components import bluetooth
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import CONF_ADDRESS
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
+from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .ble_agent import (
@@ -120,6 +122,7 @@ from .protocol.cover_inference import (
     DEFAULT_EXTEND_STALL_CURRENT_A,
     DEFAULT_EXTEND_STALL_WARMUP_SAMPLES,
 )
+from .protocol.cover_identity import CoverIdentity, IdentityCheck, check_cover_identity
 from .protocol.dtc_codes import get_name as dtc_get_name, is_fault as dtc_is_fault
 from .protocol.function_names import get_friendly_name
 from .protocol.tea import (
@@ -595,6 +598,18 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.device_names: dict[str, str] = {}
         self._metadata_raw: dict[str, DeviceMetadata] = {}
 
+        # Cover identity guard (see protocol/cover_identity.py): the
+        # (function_name, function_instance) each cover row had when first
+        # seen, persisted so a device-table rebuild while HA is down is still
+        # caught.  Motion commands are refused when a row's live metadata no
+        # longer matches; Stop is never gated.
+        self._cover_identities: dict[str, CoverIdentity] = {}
+        self._cover_identity_store: Store = Store(
+            hass, 1, f"ha_onecontrol_cover_identity_{entry.entry_id}"
+        )
+        self._cover_identities_loaded: bool = False
+        self._cover_identity_mismatch_logged: set[str] = set()
+
         # Last non-zero brightness per dimmable device (persists across off/on cycles).
         # Mirrors Android lastKnownDimmableBrightness — only updated when brightness > 0.
         self._last_known_dimmable_brightness: dict[str, int] = {}
@@ -719,6 +734,113 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Return friendly name or fallback like 'Device 0B:05'."""
         key = _device_key(table_id, device_id)
         return self.device_names.get(key, f"Device {key.upper()}")
+
+    # ------------------------------------------------------------------
+    # Cover identity guard — see protocol/cover_identity.py
+    # ------------------------------------------------------------------
+
+    def _live_cover_identity(self, key: str) -> CoverIdentity | None:
+        """Identity the gateway's metadata currently reports for *key*."""
+        meta = self._metadata_raw.get(key)
+        if meta is None:
+            return None
+        return CoverIdentity(meta.function_name, meta.function_instance)
+
+    async def _async_load_cover_identities(self) -> None:
+        """Load persisted cover identities once, before anything can learn.
+
+        Persisted values win over anything learned later: loading must finish
+        before ``_note_cover_identity`` or the command guard record a live
+        value, otherwise a table rebuilt while HA was down would simply be
+        adopted as the new truth.
+        """
+        if self._cover_identities_loaded:
+            return
+        try:
+            data = await self._cover_identity_store.async_load()
+        except Exception as exc:  # noqa: BLE001
+            _LOGGER.warning("Could not load cover identities: %s", exc)
+            data = None
+        if isinstance(data, dict):
+            for key, raw in data.items():
+                identity = CoverIdentity.from_list(raw)
+                if identity is not None:
+                    self._cover_identities.setdefault(key, identity)
+        self._cover_identities_loaded = True
+
+    def _cover_identities_to_save(self) -> dict[str, list[int]]:
+        return {k: v.to_list() for k, v in self._cover_identities.items()}
+
+    def _remember_cover_identity(self, key: str, identity: CoverIdentity) -> None:
+        self._cover_identities[key] = identity
+        self._cover_identity_store.async_delay_save(self._cover_identities_to_save, 1.0)
+        _LOGGER.info(
+            "Cover %s bound to function=%d instance=%d (%s)",
+            key.upper(),
+            identity.function_name,
+            identity.function_instance,
+            get_friendly_name(identity.function_name, identity.function_instance),
+        )
+
+    def _mismatch_message(self, key: str, live: CoverIdentity) -> str:
+        expected = self._cover_identities[key]
+        return (
+            f"Cover {key.upper()} not moved: it was bound to "
+            f"'{get_friendly_name(expected.function_name, expected.function_instance)}' "
+            f"(function={expected.function_name} instance={expected.function_instance}) "
+            f"but the gateway now reports "
+            f"'{get_friendly_name(live.function_name, live.function_instance)}' "
+            f"(function={live.function_name} instance={live.function_instance}) "
+            f"at that address — the gateway's device table may have been rebuilt. "
+            f"Stop is still allowed. If the hardware really changed, delete "
+            f".storage/ha_onecontrol_cover_identity_{self.entry.entry_id} and "
+            f"reload the integration."
+        )
+
+    def _note_cover_identity(self, key: str) -> None:
+        """Learn or re-check a cover row's identity as metadata/status arrives.
+
+        Runs before any command so a shift is logged promptly, and so the
+        identity is captured proactively rather than at first command.  Does
+        nothing until the persisted identities have loaded (see
+        ``_async_load_cover_identities``).
+        """
+        if not self._cover_identities_loaded or key not in self.covers:
+            return
+        live = self._live_cover_identity(key)
+        verdict = check_cover_identity(self._cover_identities.get(key), live)
+        if verdict is IdentityCheck.LEARN and live is not None:
+            self._remember_cover_identity(key, live)
+        elif verdict is IdentityCheck.MISMATCH and live is not None:
+            if key not in self._cover_identity_mismatch_logged:
+                self._cover_identity_mismatch_logged.add(key)
+                _LOGGER.error("%s", self._mismatch_message(key, live))
+        elif verdict is IdentityCheck.OK:
+            self._cover_identity_mismatch_logged.discard(key)
+
+    async def _async_require_cover_identity(self, table_id: int, device_id: int) -> None:
+        """Raise unless this cover row still holds the device it was bound to.
+
+        Guards every command that STARTS motion.  Never called for Stop.
+        """
+        await self._async_load_cover_identities()
+        key = _device_key(table_id, device_id)
+        live = self._live_cover_identity(key)
+        verdict = check_cover_identity(self._cover_identities.get(key), live)
+        if verdict is IdentityCheck.OK:
+            return
+        if verdict is IdentityCheck.LEARN and live is not None:
+            self._remember_cover_identity(key, live)
+            return
+        if verdict is IdentityCheck.UNVERIFIED or live is None:
+            raise HomeAssistantError(
+                f"Cover {key.upper()} not moved: the gateway's device metadata "
+                f"hasn't loaded yet, so its identity can't be verified. "
+                f"Try again in a few seconds."
+            )
+        message = self._mismatch_message(key, live)
+        _LOGGER.error("%s", message)
+        raise HomeAssistantError(message)
 
     def cover_inferred_closed(self, table_id: int, device_id: int) -> bool | None:
         """Best-guess stowed state for a cover, from passive stall inference.
@@ -987,6 +1109,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         confirmed (the one real attempt stopped on its own for an
         unexplained reason). Stay ready to intervene.
         """
+        await self._async_require_cover_identity(table_id, device_id)
         _LOGGER.warning(
             "Cover %s: sending TEST Reverse command byte=0x%02X (table=%d device=0x%02X) — "
             "THIS STARTS MOTION with no auto-stop attached; Stop's reliability against "
@@ -1053,6 +1176,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         same as everything else (it cancels whatever's in _hbridge_motion_tasks
         regardless of direction).
         """
+        await self._async_require_cover_identity(table_id, device_id)
         key = _device_key(table_id, device_id)
         name = self.device_name(table_id, device_id)
         existing = self._hbridge_motion_tasks.get(key)
@@ -1164,6 +1288,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         async_stop_hbridge_motion cancels it. Cancels any existing motion
         loop for this device first.
         """
+        await self._async_require_cover_identity(table_id, device_id)
         key = _device_key(table_id, device_id)
         name = self.device_name(table_id, device_id)
         existing = self._hbridge_motion_tasks.get(key)
@@ -1281,6 +1406,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         detector confirms closed, a watchdog fires, or async_stop_hbridge_motion
         cancels it. Cancels any existing motion loop for this device first.
         """
+        await self._async_require_cover_identity(table_id, device_id)
         key = _device_key(table_id, device_id)
         name = self.device_name(table_id, device_id)
         existing = self._hbridge_motion_tasks.get(key)
@@ -1782,6 +1908,9 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """Establish BLE connection and authenticate."""
         if self._closed:
             return
+        # Persisted cover identities must be in place before any metadata can
+        # be compared against them (see _async_load_cover_identities).
+        await self._async_load_cover_identities()
         async with self._connect_lock:
             if self._closed or self._connected:
                 return
@@ -4254,6 +4383,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
                 frame.hex(),
             )
             self.covers[key] = event
+            self._note_cover_identity(key)
             self._update_cover_stall_inference(event)
             self._ensure_metadata_for_table(event.table_id)
 
@@ -4346,6 +4476,7 @@ class OneControlCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self._metadata_raw[key] = meta
         name = get_friendly_name(meta.function_name, meta.function_instance)
         self.device_names[key] = name
+        self._note_cover_identity(key)
         self._metadata_loaded_tables.add(meta.table_id)
         # Record the CRC for the gateway's primary table so reconnects can skip
         # re-requesting metadata when the CRC hasn't changed.
